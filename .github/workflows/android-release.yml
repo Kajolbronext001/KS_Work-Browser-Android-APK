@@ -1,0 +1,123 @@
+name: Build & Release KS_Work_PRO APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g., v1.0.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      APK_OUTPUT_DIR: app/build/outputs/apk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Ensure debug keystore exists for debugConfig signing
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build Debug APK (installable)
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew :app:assembleDebug --no-daemon
+          else
+            gradle :app:assembleDebug --no-daemon
+          fi
+          cp "${APK_OUTPUT_DIR}/debug/app-debug.apk" "KS_Work_PRO-debug.apk"
+
+      - name: Build Signed Release APK (when keystore secrets are configured)
+        id: release_apk
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${GITHUB_WORKSPACE}/my-upload-key.jks"
+            export KEYSTORE_PATH="${GITHUB_WORKSPACE}/my-upload-key.jks"
+            if [ -f ./gradlew ]; then
+              ./gradlew :app:assembleRelease --no-daemon
+            else
+              gradle :app:assembleRelease --no-daemon
+            fi
+            cp "${APK_OUTPUT_DIR}/release/app-release.apk" "KS_Work_PRO-release.apk"
+            echo "has_release=true" >> "$GITHUB_OUTPUT"
+            rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks"
+          else
+            echo "has_release=false" >> "$GITHUB_OUTPUT"
+            echo "Release keystore secrets not set; publishing installable debug APK."
+          fi
+
+      - name: Upload APK build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KS_Work_PRO-APKs
+          path: |
+            KS_Work_PRO-*.apk
+
+      - name: Determine release tag
+        id: tag_info
+        run: |
+          if [ -n "${{ github.event.inputs.release_tag }}" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag_info.outputs.tag }}
+          name: "KS_Work_PRO ${{ steps.tag_info.outputs.tag }}"
+          body: |
+            Automated APK build for **KS_Work_PRO** ("Your Virtual Workspace. Your Browser. Your Control.").
+
+            - 100% On-Device Chromium Mod (Local Phone Storage & RAM)
+            - Hardware-accelerated smooth 40–80+ FPS UI with live telemetry
+            - Multi-profile isolation, 10-brand device presets, HTTP/HTTPS/SOCKS5 proxy tester, Find in Page, JS Console Inspector, and Keystore-encrypted credentials
+
+            Install `KS_Work_PRO-release.apk` (when signing secrets are configured) or `KS_Work_PRO-debug.apk`.
+          files: |
+            KS_Work_PRO-*.apk
+          draft: false
+          prerelease: false
