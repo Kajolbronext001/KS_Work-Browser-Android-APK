@@ -30,67 +30,104 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify Android SDK & accept licenses
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
 
-      - name: Set up Gradle 9.3.1
+          # Locate pre-installed sdkmanager on ubuntu-latest
+          SDKMANAGER=""
+          for candidate in \
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "${SDK_ROOT}/cmdline-tools/bin/sdkmanager" \
+            "${SDK_ROOT}/tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::notice::Downloading Android command-line tools..."
+            mkdir -p "${SDK_ROOT}/cmdline-tools"
+            curl -sSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d "${SDK_ROOT}/cmdline-tools"
+            rm -rf "${SDK_ROOT}/cmdline-tools/latest"
+            mv "${SDK_ROOT}/cmdline-tools/cmdline-tools" "${SDK_ROOT}/cmdline-tools/latest"
+            rm -f /tmp/cmdline-tools.zip
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          yes | "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="${SDK_ROOT}" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0" || \
+            "$SDKMANAGER" --sdk_root="${SDK_ROOT}" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.3.1'
 
       - name: Ensure debug keystore exists for debugConfig signing
         run: |
+          set -euo pipefail
           if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+            if [ -s debug.keystore.base64 ]; then
+              base64 --decode debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -noprompt \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
 
       - name: Build Debug APK (installable)
         run: |
-          if [ -f ./gradlew ]; then
+          set -euo pipefail
+          if [ -f ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x ./gradlew
-            ./gradlew :app:assembleDebug --no-daemon
+            ./gradlew :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
           else
-            gradle :app:assembleDebug --no-daemon
+            echo "::notice::Using runner Gradle 9.3.1 (wrapper jar missing)"
+            gradle :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
           fi
           cp "${APK_OUTPUT_DIR}/debug/app-debug.apk" "KS_Work_PRO-debug.apk"
+          ls -lh KS_Work_PRO-debug.apk
 
-      - name: Build Signed Release APK (when keystore secrets are configured)
+      - name: Build Signed Release APK (optional)
         id: release_apk
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${GITHUB_WORKSPACE}/my-upload-key.jks"
+          set -euo pipefail
+          if [ -n "${RELEASE_KEYSTORE_BASE64}" ] && [ -n "${STORE_PASSWORD}" ] && [ -n "${KEY_PASSWORD}" ]; then
+            echo "${RELEASE_KEYSTORE_BASE64}" | base64 --decode > "${GITHUB_WORKSPACE}/my-upload-key.jks"
             export KEYSTORE_PATH="${GITHUB_WORKSPACE}/my-upload-key.jks"
-            if [ -f ./gradlew ]; then
-              ./gradlew :app:assembleRelease --no-daemon
+            if [ -f ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+              ./gradlew :app:assembleRelease --no-daemon --no-configuration-cache --stacktrace
             else
-              gradle :app:assembleRelease --no-daemon
+              gradle :app:assembleRelease --no-daemon --no-configuration-cache --stacktrace
             fi
             cp "${APK_OUTPUT_DIR}/release/app-release.apk" "KS_Work_PRO-release.apk"
-            echo "has_release=true" >> "$GITHUB_OUTPUT"
             rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks"
+            echo "has_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_release=false" >> "$GITHUB_OUTPUT"
-            echo "Release keystore secrets not set; publishing installable debug APK."
+            echo "Release keystore secrets not set; publishing installable KS_Work_PRO-debug.apk."
           fi
 
       - name: Upload APK build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: KS_Work_PRO-APKs
-          path: |
-            KS_Work_PRO-*.apk
+          path: KS_Work_PRO-*.apk
 
       - name: Determine release tag
         id: tag_info
@@ -116,8 +153,7 @@ jobs:
             - Hardware-accelerated smooth 40–80+ FPS UI with live telemetry
             - Multi-profile isolation, 10-brand device presets, HTTP/HTTPS/SOCKS5 proxy tester, Find in Page, JS Console Inspector, and Keystore-encrypted credentials
 
-            Install `KS_Work_PRO-release.apk` (when signing secrets are configured) or `KS_Work_PRO-debug.apk`.
-          files: |
-            KS_Work_PRO-*.apk
+            Download and install `KS_Work_PRO-release.apk` (if signing secrets are configured) or `KS_Work_PRO-debug.apk`.
+          files: KS_Work_PRO-*.apk
           draft: false
           prerelease: false
